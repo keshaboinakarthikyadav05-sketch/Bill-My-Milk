@@ -5,7 +5,7 @@ services:
     rootDir: backend
     buildCommand: pip install -r requirements.txt
     preDeployCommand: flask --app wsgi:app db upgrade
-    startCommand: gunicorn wsgi:app --bind 0.0.0.0:$PORT --workers 1 --threads 8 --timeout 120
+    startCommand: flask --app wsgi:app db upgrade && gunicorn wsgi:app --bind 0.0.0.0:$PORT --workers 1 --threads 8 --timeout 120
     healthCheckPath: /api/v1/health
     envVars:
       - key: FLASK_ENV
@@ -23,25 +23,15 @@ services:
           name: dairyflow-db
           property: connectionString
       - key: FRONTEND_URL
-        sync: false
+        value: https://bill-my-milk-frontend.vercel.app
       - key: CORS_ORIGINS
-        sync: false
+        value: https://bill-my-milk-frontend.vercel.app
       - key: JWT_COOKIE_SECURE
         value: "true"
       - key: JWT_COOKIE_SAMESITE
         value: "None"
       - key: STORAGE_BACKEND
-        value: s3
-      - key: STORAGE_ENDPOINT
-        sync: false
-      - key: STORAGE_REGION
-        value: auto
-      - key: STORAGE_BUCKET
-        sync: false
-      - key: STORAGE_ACCESS_KEY
-        sync: false
-      - key: STORAGE_SECRET_KEY
-        sync: false
+        value: postgres
       - key: WHATSAPP_PROVIDER
         value: disabled
 

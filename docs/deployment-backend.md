@@ -5,11 +5,11 @@
 2. Verify connection security uses TLS (`?sslmode=require` on external connections; Render internal connections stay within private networking).
 3. Copy the **Internal Database URL** for the Render Web Service (`DATABASE_URL`). Note: `backend/config.py` automatically normalizes `postgres://` and `postgresql://` to `postgresql+psycopg://`.
 
-## 2. Private Object Storage (S3-Compatible)
-Production requires durable private object storage (`STORAGE_BACKEND=s3`) so invoices survive container restarts/redeploys:
-1. Provision a private bucket (e.g. Cloudflare R2, AWS S3, or Backblaze B2) with public access **disabled**.
-2. Create an API key pair scoped strictly to that bucket.
-3. Configure `STORAGE_BACKEND=s3`, `STORAGE_ENDPOINT` (for R2/B2), `STORAGE_REGION`, `STORAGE_BUCKET`, `STORAGE_ACCESS_KEY`, `STORAGE_SECRET_KEY`.
+## 2. Invoice PDF Storage (Free PostgreSQL Storage Default — No Paid S3/R2 Needed)
+By default in production (`STORAGE_BACKEND=postgres`), generated invoice PDFs are stored durably and privately in the PostgreSQL `stored_files` table (`BYTEA` with SHA-256 checksum & size limit validation). No Cloudflare R2 or AWS S3 account is required.
+
+- **Do NOT use `STORAGE_BACKEND=local_private` in production on Render**: Render's ordinary container filesystem is ephemeral and is wiped on deploys or restarts.
+- Optional S3 upgrade later: if you later want external S3/R2 storage, set `STORAGE_BACKEND=s3`, `STORAGE_ENDPOINT`, `STORAGE_REGION`, `STORAGE_BUCKET`, `STORAGE_ACCESS_KEY`, `STORAGE_SECRET_KEY`.
 
 ## 3. Render Web Service Configuration
 Create a **Web Service** linked to your GitHub repository (or deploy via `render.yaml`):
@@ -17,7 +17,7 @@ Create a **Web Service** linked to your GitHub repository (or deploy via `render
 - **Runtime**: Python 3 (`backend/runtime.txt` specifies `python-3.12.8`)
 - **Build Command**: `pip install -r requirements.txt`
 - **Pre-Deploy Command** (controlled single-execution migration step): `flask --app wsgi:app db upgrade`
-- **Start Command**: `gunicorn wsgi:app --bind 0.0.0.0:$PORT --workers 1 --threads 8 --timeout 120` (use `--workers 2 --threads 4` when pairing with a shared `RATELIMIT_STORAGE_URI=redis://...`)
+- **Start Command**: `flask --app wsgi:app db upgrade && gunicorn wsgi:app --bind 0.0.0.0:$PORT --workers 1 --threads 8 --timeout 120` (runs migrations safely even on Render Free instances)
 - **Health Check Path**: `/api/v1/health`
 
 ## 4. Required Production Environment Variables
@@ -26,10 +26,10 @@ Set these in Render → **Environment** (never commit them):
 - `SECRET_KEY` (64+ random chars)
 - `JWT_SECRET_KEY` (different 64+ random chars)
 - `DATABASE_URL` (PostgreSQL URL)
-- `FRONTEND_URL` & `CORS_ORIGINS` (approved Vercel frontend URLs)
+- `FRONTEND_URL` & `CORS_ORIGINS` (`https://bill-my-milk-frontend.vercel.app`)
 - `JWT_COOKIE_SECURE=true`
 - `JWT_COOKIE_SAMESITE=None` (or `Lax` if using same root domain subdomains)
-- `STORAGE_BACKEND=s3`, `STORAGE_BUCKET`, `STORAGE_ACCESS_KEY`, `STORAGE_SECRET_KEY`, `STORAGE_ENDPOINT`, `STORAGE_REGION`
+- `STORAGE_BACKEND=postgres` *(free PostgreSQL storage; only add `STORAGE_BUCKET`/`STORAGE_ACCESS_KEY`/`STORAGE_SECRET_KEY` if switching to `s3`)*
 - `TIMEZONE=Asia/Kolkata`
 - `LOG_LEVEL=INFO`
 - One-time Manager bootstrap vars (temporary): `MANAGER_INITIAL_NAME`, `MANAGER_INITIAL_USERNAME`, `MANAGER_INITIAL_EMAIL`, `MANAGER_INITIAL_PASSWORD=<initial_secret>` (never store secrets in Git; delete `MANAGER_INITIAL_PASSWORD` once bootstrapped)
@@ -55,7 +55,7 @@ flask --app wsgi:app retry-whatsapp
 ```bash
 curl -sS https://<your-backend>.onrender.com/api/v1/health
 ```
-Confirm HTTP `200`, `"database": "healthy"`, `"environment": "production"`, and `"storage_backend": "s3"`.
+Confirm HTTP `200`, `"database": "healthy"`, `"schema_ready": true`, `"environment": "production"`, and `"storage_backend": "postgres"` (or `"s3"`).
 
 To roll back the latest schema migration after restoring a PostgreSQL backup (`pg_restore`), run inside `backend/`:
 ```bash

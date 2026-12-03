@@ -33,7 +33,7 @@ flowchart LR
 
 ### 3. Persistence & Storage
 - **PostgreSQL** stores all relational records, partial unique indexes, check constraints, and immutable audit logs.
-- **Private Object Storage (`app/storage/invoice_storage.py`)** stores generated PDF invoices using `S3PrivateStorage` (production) or `LocalPrivateStorage` (local development only). Files are never exposed publicly; downloads go through authenticated endpoints (`GET /api/v1/invoices/<id>/download`) or short-lived presigned URLs.
+- **Private Invoice Storage (`app/storage/invoice_storage.py`)** stores generated PDF invoices using `PostgresPrivateStorage` (default zero-cost production durable storage in PostgreSQL `stored_files`), optional `S3PrivateStorage`, or `LocalPrivateStorage` (local development only; never on Render because its container disk is ephemeral). Files are never exposed publicly; downloads go through authenticated endpoints (`GET /api/v1/invoices/<id>/download`).
 
 ### 4. External Integrations
 - **Meta WhatsApp Business Cloud API (`app/services/whatsapp_service.py`)**:

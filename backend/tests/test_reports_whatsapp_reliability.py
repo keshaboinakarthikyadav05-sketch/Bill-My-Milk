@@ -201,6 +201,7 @@ def test_pagination_large_customer_list_and_health_check(
     health = client.get("/api/v1/health")
     assert health.status_code == 200
     assert health.get_json()["data"]["database"] == "healthy"
+    assert health.get_json()["data"]["schema_ready"] is True
 
     openapi = client.get("/api/v1/openapi.json")
     assert openapi.status_code == 200
@@ -229,19 +230,111 @@ def test_production_config_rejects_sqlite_and_missing_secrets(monkeypatch):
 
     monkeypatch.setenv("WHATSAPP_PROVIDER", "disabled")
     monkeypatch.setenv("STORAGE_BACKEND", "local_private")
-    with pytest.raises(RuntimeError, match="STORAGE_BACKEND=s3"):
+    with pytest.raises(RuntimeError, match="ephemeral"):
         ProductionConfig.validate()
 
+    # PostgreSQL-only deployment succeeds WITHOUT S3 env vars
+    monkeypatch.delenv("STORAGE_BACKEND", raising=False)
+    monkeypatch.delenv("STORAGE_BUCKET", raising=False)
+    monkeypatch.delenv("STORAGE_ACCESS_KEY", raising=False)
+    monkeypatch.delenv("STORAGE_SECRET_KEY", raising=False)
+    monkeypatch.setenv("FRONTEND_URL", "https://billmymilk.vercel.app")
+    monkeypatch.setenv("CORS_ORIGINS", "https://billmymilk.vercel.app")
+    cfg_pg = ProductionConfig.validate()
+    assert cfg_pg["STORAGE_BACKEND"] == "postgres"
+    assert cfg_pg["JWT_COOKIE_SECURE"] is True
+    assert cfg_pg["JWT_COOKIE_SAMESITE"] == "None"
+    assert "https://billmymilk.vercel.app" in cfg_pg["CORS_ORIGINS"]
+    assert "https://bill-my-milk-frontend.vercel.app" in cfg_pg["CORS_ORIGINS"]
+
+    # Switching explicitly to S3 still validates S3 credentials
     monkeypatch.setenv("STORAGE_BACKEND", "s3")
+    with pytest.raises(RuntimeError, match="STORAGE_BUCKET"):
+        ProductionConfig.validate()
     monkeypatch.setenv("STORAGE_BUCKET", "bmm-private")
     monkeypatch.setenv("STORAGE_ACCESS_KEY", "ak")
     monkeypatch.setenv("STORAGE_SECRET_KEY", "sk")
-    monkeypatch.setenv("FRONTEND_URL", "https://billmymilk.vercel.app")
-    monkeypatch.setenv("CORS_ORIGINS", "https://billmymilk.vercel.app")
     cfg = ProductionConfig.validate()
-    assert cfg["JWT_COOKIE_SECURE"] is True
-    assert cfg["JWT_COOKIE_SAMESITE"] == "None"
-    assert "https://billmymilk.vercel.app" in cfg["CORS_ORIGINS"]
+    assert cfg["STORAGE_BACKEND"] == "s3"
+
+
+def test_postgres_invoice_storage_end_to_end_and_security(
+    app, client, admin_headers, make_staff, make_customer
+):
+    import pytest
+    import sqlalchemy as sa
+    from extensions import db
+    from app.models.billing import InvoiceFileRecord, StoredFile
+    from app.storage.invoice_storage import PostgresPrivateStorage
+
+    prev_backend = app.config.get("STORAGE_BACKEND")
+    app.config["STORAGE_BACKEND"] = "postgres"
+    try:
+        cust, cust_pw = make_customer(full_name="Anjali Nair", whatsapp_number="9855551111")
+        other_cust, other_pw = make_customer(full_name="Other User", whatsapp_number="9855552222")
+        staff, staff_pw = make_staff(full_name="Mohan Staff", username="mohan_pg")
+
+        client.post(
+            "/api/v1/deliveries",
+            headers=admin_headers,
+            json={
+                "customer_id": str(cust.id),
+                "delivery_date": "2026-03-04",
+                "session": "morning",
+                "status": "delivered",
+                "quantity_ml": 1000,
+            },
+        )
+        bill_resp = client.post(
+            "/api/v1/billing/generate",
+            headers=admin_headers,
+            json={"customer_id": str(cust.id), "year": 2026, "month": 3, "finalize": True},
+        )
+        assert bill_resp.status_code == 201
+        bill_id = bill_resp.get_json()["data"]["id"]
+
+        with app.app_context():
+            rec = db.session.scalar(
+                sa.select(InvoiceFileRecord).where(InvoiceFileRecord.bill_id == bill_id)
+            )
+            assert rec is not None
+            assert rec.storage_backend == "postgres"
+            stored = db.session.scalar(
+                sa.select(StoredFile).where(StoredFile.object_key == rec.object_key)
+            )
+            assert stored is not None
+            assert stored.sha256_checksum == rec.sha256_checksum
+            assert bytes(stored.content).startswith(b"%PDF-")
+
+        # Owning customer and Admin can download; signed_url falls back cleanly to stream
+        dl_admin = client.get(
+            f"/api/v1/invoices/{bill_id}/download?mode=signed_url", headers=admin_headers
+        )
+        assert dl_admin.status_code == 200
+        assert dl_admin.mimetype == "application/pdf"
+        assert dl_admin.data.startswith(b"%PDF-")
+
+        cust_headers, _ = login_and_get_headers(client, "9855551111", cust_pw)
+        assert client.get(f"/api/v1/invoices/{bill_id}/download", headers=cust_headers).status_code == 200
+
+        other_headers, _ = login_and_get_headers(client, "9855552222", other_pw)
+        assert client.get(f"/api/v1/invoices/{bill_id}/download", headers=other_headers).status_code == 403
+
+        staff_headers, _ = login_and_get_headers(client, staff.user.username, staff_pw)
+        assert client.get(f"/api/v1/invoices/{bill_id}/download", headers=staff_headers).status_code == 403
+
+        # Validation guards: empty, oversize, bad content type, path traversal
+        pg_store = PostgresPrivateStorage(max_bytes=128)
+        with pytest.raises(ValueError, match="empty"):
+            pg_store.put_bytes("invoices/empty.pdf", b"")
+        with pytest.raises(ValueError, match="limit"):
+            pg_store.put_bytes("invoices/big.pdf", b"x" * 200)
+        with pytest.raises(ValueError, match="content type"):
+            pg_store.put_bytes("invoices/evil.html", b"<script>1</script>", content_type="text/html")
+        with pytest.raises(ValueError, match="Invalid object key"):
+            pg_store.put_bytes("../etc/passwd", b"abc")
+    finally:
+        app.config["STORAGE_BACKEND"] = prev_backend
 
 
 def test_concurrent_duplicate_delivery_constraint_protection(

@@ -12,10 +12,6 @@ REQUIRED = [
     "DATABASE_URL",
     "FRONTEND_URL",
     "CORS_ORIGINS",
-    "STORAGE_BACKEND",
-    "STORAGE_BUCKET",
-    "STORAGE_ACCESS_KEY",
-    "STORAGE_SECRET_KEY",
 ]
 
 
@@ -37,8 +33,17 @@ def main() -> int:
         if len(val) < 32 or "replace-with" in val or "dev-only" in val:
             errors.append(f"{secret_key} must be a strong random secret (>= 32 chars).")
 
-    if os.environ.get("STORAGE_BACKEND", "").lower() != "s3":
-        errors.append("STORAGE_BACKEND must be 's3' (durable private object storage) in production.")
+    storage_backend = (os.environ.get("STORAGE_BACKEND") or "postgres").strip().lower()
+    if storage_backend == "local_private":
+        errors.append(
+            "STORAGE_BACKEND='local_private' is not durable on Render (ephemeral filesystem). Use 'postgres' or 's3'."
+        )
+    elif storage_backend not in {"postgres", "s3"}:
+        errors.append("STORAGE_BACKEND must be 'postgres' (PostgreSQL storage) or 's3' in production.")
+    elif storage_backend == "s3":
+        for key in ("STORAGE_BUCKET", "STORAGE_ACCESS_KEY", "STORAGE_SECRET_KEY"):
+            if not os.environ.get(key):
+                errors.append(f"Missing required env var for S3 storage: {key}")
 
     if os.environ.get("WHATSAPP_PROVIDER", "").lower() == "mock":
         errors.append("WHATSAPP_PROVIDER='mock' is not allowed in production.")

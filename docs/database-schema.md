@@ -48,7 +48,8 @@ erDiagram
 | `bill_adjustments` | `id`, `bill_id` (FK), `amount`, `reason` | Post-finalization discounts/surcharges without altering `milk_charges` |
 | `payments` | `id`, `payment_number` (unique), `customer_id`, `bill_id`, `amount > 0`, `payment_method`, `is_voided` | Recorded customer payments and void records |
 | `payment_allocations` | `id`, `payment_id`, `bill_id` (nullable = opening balance), `allocated_amount > 0` | Explicit rupee allocation preventing double-counting |
-| `invoice_file_records` | `id`, `bill_id` (unique FK), `storage_backend`, `object_key`, `sha256_checksum` | Tracks PDF files stored in private S3 or dev local storage |
+| `invoice_file_records` | `id`, `bill_id` (unique FK), `storage_backend`, `object_key`, `sha256_checksum` | Tracks PDF metadata across PostgreSQL, S3, or dev local storage |
+| `stored_files` | `id`, `object_key` (unique), `content_type`, `file_size_bytes > 0`, `sha256_checksum`, `content` (`BYTEA`) | Durable private PostgreSQL file storage when external S3/R2 is not used |
 | `whatsapp_logs` | `id`, `customer_id`, `bill_id`, `provider`, `provider_message_id`, `status`, `idempotency_key` (unique) | Send attempts, webhook delivery/read receipts, retry state |
 | `audit_logs` | `id`, `actor_user_id`, `action`, `entity_type`, `entity_id`, `reason`, `before_state`, `after_state` | Immutable audit trail for sensitive operations |
 | `business_settings` | `id` (singleton), `dairy_name`, `upi_id`, `invoice_prefix`, `default_due_days` | Configurable dairy profile and invoice payment instructions |

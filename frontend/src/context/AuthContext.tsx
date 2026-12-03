@@ -162,6 +162,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     const endpoint = portal === 'manager' ? '/auth/manager/login' : '/auth/login';
     const resp = await api.post(endpoint, { username, password, portal });
     const data = resp.data?.data;
+    if (!data?.access_token || !data?.user) {
+      throw new Error(
+        'Unexpected response from authentication server. Please verify the API configuration and try again.'
+      );
+    }
     return completeAuthSession({
       access_token: data.access_token,
       csrf_token: data.csrf_token,
@@ -190,6 +195,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       new_password: newPassword,
     });
     const data = resp.data?.data;
+    if (!data?.access_token || !data?.user) {
+      throw new Error('Unexpected response while updating password. Please try again.');
+    }
     return completeAuthSession({
       access_token: data.access_token,
       csrf_token: data.csrf_token,

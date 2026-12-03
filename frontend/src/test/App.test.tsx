@@ -12,8 +12,10 @@ import {
   api,
   clearSessionTokens,
   CSRF_STORAGE_KEY,
+  extractApiError,
   hasStoredSessionHint,
   refreshAccessTokenDetailed,
+  resolveApiBaseUrl,
   setSessionTokens,
 } from '../services/api';
 import { formatINR, formatLitres } from '../utils/format';
@@ -297,5 +299,62 @@ describe('ManagerDashboardPage admin-only governance portal', () => {
 
     await userEvent.click(screen.getByRole('button', { name: /^Create Admin$/i }));
     expect(await screen.findByText(/Passwords do not match/i)).toBeInTheDocument();
+  });
+});
+
+describe('Production API URL normalization & user-friendly login error messages', () => {
+  beforeEach(() => {
+    clearSessionTokens();
+    vi.restoreAllMocks();
+  });
+
+  it('normalizes VITE_API_BASE_URL with or without trailing slash or /api/v1 suffix', () => {
+    expect(resolveApiBaseUrl('')).toBe('/api/v1');
+    expect(resolveApiBaseUrl('https://bill-my-milk.onrender.com')).toBe(
+      'https://bill-my-milk.onrender.com/api/v1'
+    );
+    expect(resolveApiBaseUrl('https://bill-my-milk.onrender.com/')).toBe(
+      'https://bill-my-milk.onrender.com/api/v1'
+    );
+    expect(resolveApiBaseUrl('https://bill-my-milk.onrender.com/api/v1/')).toBe(
+      'https://bill-my-milk.onrender.com/api/v1'
+    );
+  });
+
+  it('formats helpful non-secret login errors for 401, 503 cold-start, timeout, and CORS failures', async () => {
+    const err401 = Object.assign(new Error('Request failed'), {
+      isAxiosError: true,
+      response: { status: 401, data: { error: 'Invalid username or password.' } },
+    });
+    expect(extractApiError(err401)).toBe('Invalid username or password.');
+
+    const err503 = Object.assign(new Error('Service Unavailable'), {
+      isAxiosError: true,
+      response: { status: 503, data: '' },
+    });
+    expect(extractApiError(err503)).toMatch(/starting up or temporarily unavailable/i);
+
+    const errTimeout = Object.assign(new Error('timeout'), {
+      isAxiosError: true,
+      code: 'ECONNABORTED',
+    });
+    expect(extractApiError(errTimeout)).toMatch(/timed out/i);
+
+    const errCors = Object.assign(new Error('Network Error'), {
+      isAxiosError: true,
+    });
+    expect(extractApiError(errCors)).toMatch(/Unable to reach the Bill My Milk server/i);
+
+    vi.spyOn(api, 'post').mockRejectedValueOnce(err401);
+    window.history.pushState({}, '', '/login');
+    render(<App />);
+    await userEvent.type(
+      await screen.findByPlaceholderText(/Enter username or 10-digit WhatsApp/i),
+      'test_admin'
+    );
+    await userEvent.type(screen.getByPlaceholderText(/Enter your password/i), 'WrongPass1');
+    await userEvent.click(screen.getByRole('button', { name: /sign in/i }));
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('Invalid username or password.');
   });
 });

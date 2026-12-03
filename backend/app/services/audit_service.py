@@ -21,9 +21,8 @@ def record_audit_log(
 
     if has_request_context():
         forwarded_for = request.headers.get("X-Forwarded-For", "")
-        ip_address = (
-            forwarded_for.split(",")[0].strip() if forwarded_for else request.remote_addr
-        )
+        raw_ip = forwarded_for.split(",")[0].strip() if forwarded_for else (request.remote_addr or "")
+        ip_address = raw_ip[:64] or None
         user_agent = (request.headers.get("User-Agent") or "")[:255] or None
 
         if actor_user_id is None:

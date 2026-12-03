@@ -30,11 +30,11 @@
 
 - **Security Headers**: `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: strict-origin-when-cross-origin`, `Permissions-Policy`, `Cache-Control: no-store`, and strict `Content-Security-Policy` headers applied on every API response.
 - **CORS**: Restricted strictly to `CORS_ORIGINS` (`supports_credentials=True`).
-- **Private Invoices**: Production rejects `STORAGE_BACKEND != s3`. PDFs are uploaded with `ACL="private"` and served only through authorized API downloads or short-lived S3 presigned URLs.
+- **Private Invoices**: Production enforces durable storage (`STORAGE_BACKEND=postgres` by default, or `s3`) and rejects ephemeral `local_private` disk storage. Invoice PDFs stored in PostgreSQL (`stored_files`) are size-bounded, SHA-256 verified, and served strictly through authenticated endpoints (`@role_required("admin", "customer")` + ownership verification).
 - **Error Handling**: Global Flask error handlers return standardized JSON errors without exposing stack traces, SQL errors, or secrets. `DEBUG` is forced `False` in all environments.
 
 ## 4. Known Security Limitations & Production Actions Required
 
 1. **Rate-Limiting Storage**: By default, `RATELIMIT_STORAGE_URI=memory://` is per-worker. If scaling Render above 1 Gunicorn worker or multiple instances, provision a managed Redis instance and set `RATELIMIT_STORAGE_URI=redis://...`.
 2. **Cross-Origin Refresh Cookies**: When deploying Vercel (`*.vercel.app`) and Render (`*.onrender.com`) on different domains, browsers with strict third-party cookie blocking (e.g., Safari ITP) may block cross-site cookies (`SameSite=None; Secure`). For production reliability across all browsers, serve frontend and API under the same root domain (e.g., `app.yourdomain.com` and `api.yourdomain.com`) with `JWT_COOKIE_SAMESITE=Lax` or configure a custom domain on both platforms.
-3. **External Secrets**: Production requires strong 64-character `SECRET_KEY` and `JWT_SECRET_KEY`, managed PostgreSQL TLS (`sslmode=require`), S3-compatible private bucket credentials, and Meta WhatsApp Business Cloud API credentials (`META_WHATSAPP_TOKEN`, `META_WHATSAPP_APP_SECRET`, etc.).
+3. **External Secrets**: Production requires strong 64-character `SECRET_KEY` and `JWT_SECRET_KEY` and managed PostgreSQL TLS (`sslmode=require`). Optional S3 credentials (`STORAGE_BUCKET`, `STORAGE_ACCESS_KEY`, `STORAGE_SECRET_KEY`) and Meta WhatsApp Business Cloud API credentials (`META_WHATSAPP_TOKEN`, `META_WHATSAPP_APP_SECRET`, etc.) are only needed when enabling those optional integrations.

@@ -1,8 +1,19 @@
 import axios, { AxiosError, AxiosHeaders, InternalAxiosRequestConfig } from 'axios';
 import type { User } from '../types';
 
-const API_BASE_URL =
-  import.meta.env.VITE_API_BASE_URL || '/api/v1';
+export function resolveApiBaseUrl(rawUrl?: string): string {
+  const configured = (rawUrl ?? (import.meta.env.VITE_API_BASE_URL as string | undefined) ?? '').trim();
+  if (!configured) {
+    return '/api/v1';
+  }
+  const normalized = configured.replace(/\/+$/, '');
+  if (normalized.endsWith('/api/v1')) {
+    return normalized;
+  }
+  return `${normalized}/api/v1`;
+}
+
+const API_BASE_URL = resolveApiBaseUrl();
 
 // Store ONLY the non-secret double-submit CSRF token and session hint in localStorage so reloads
 // and multi-tab navigation can exchange the HttpOnly refresh cookie for a fresh in-memory access token.
@@ -84,6 +95,7 @@ function getStoredCsrfToken(): string | null {
 export const api = axios.create({
   baseURL: API_BASE_URL,
   withCredentials: true,
+  timeout: 45000,
   headers: {
     'Content-Type': 'application/json',
   },
@@ -95,7 +107,10 @@ api.interceptors.request.use((config: InternalAxiosRequestConfig) => {
     headers.set('Authorization', `Bearer ${inMemoryAccessToken}`);
   }
   const csrf = getStoredCsrfToken();
-  if (csrf && config.url?.includes('/auth/')) {
+  if (
+    csrf &&
+    (config.url?.includes('/auth/refresh') || config.url?.includes('/auth/logout'))
+  ) {
     headers.set('X-CSRF-TOKEN', csrf);
   }
   config.headers = headers;
@@ -119,7 +134,7 @@ export async function refreshAccessTokenDetailed(): Promise<RefreshResult> {
       const resp = await axios.post(
         `${API_BASE_URL}/auth/refresh`,
         {},
-        { withCredentials: true, headers, timeout: 15000 }
+        { withCredentials: true, headers, timeout: 45000 }
       );
       const payload = resp.data?.data;
       if (payload?.access_token) {
@@ -198,9 +213,13 @@ api.interceptors.response.use(
 
 export function extractApiError(err: unknown, fallback = 'Request failed.'): string {
   if (axios.isAxiosError(err)) {
-    const data = err.response?.data as
-      | { error?: string; details?: Record<string, string[]> }
-      | undefined;
+    const status = err.response?.status;
+    const rawData = err.response?.data;
+    const data =
+      rawData && typeof rawData === 'object'
+        ? (rawData as { error?: string; details?: Record<string, string[]> })
+        : undefined;
+
     if (data?.details && typeof data.details === 'object') {
       const firstKey = Object.keys(data.details)[0];
       const firstMsgs = data.details[firstKey];
@@ -209,6 +228,19 @@ export function extractApiError(err: unknown, fallback = 'Request failed.'): str
       }
     }
     if (data?.error) return data.error;
+
+    if (status === 404) {
+      return 'Authentication service endpoint was not found. Please check your configuration and try again.';
+    }
+    if (status === 502 || status === 503 || status === 504) {
+      return 'The Bill My Milk server is starting up or temporarily unavailable. Please wait 15–30 seconds and try again.';
+    }
+    if (!err.response) {
+      if (err.code === 'ECONNABORTED') {
+        return 'Connection timed out while waiting for the Bill My Milk server. Please try again.';
+      }
+      return 'Unable to reach the Bill My Milk server (network or CORS issue). Please verify your connection and try again shortly.';
+    }
   }
   if (err instanceof Error && err.message) return err.message;
   return fallback;

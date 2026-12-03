@@ -8,6 +8,7 @@ from app.models.billing import (
     MonthlyBill,
     Payment,
     PaymentAllocation,
+    StoredFile,
 )
 from app.models.dairy import (
     Customer,
@@ -55,6 +56,7 @@ __all__ = [
     "Payment",
     "PaymentAllocation",
     "InvoiceFileRecord",
+    "StoredFile",
     "WHATSAPP_STATUSES",
     "WhatsAppLog",
     "AuditLog",

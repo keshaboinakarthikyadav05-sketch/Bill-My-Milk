@@ -13,6 +13,8 @@ def health_check():
     try:
         db.session.execute(sa.text("SELECT 1"))
         db_status = "healthy"
+        inspector = sa.inspect(db.engine)
+        schema_ready = inspector.has_table("users") and inspector.has_table("stored_files")
     except Exception:
         return error_response(
             "Database health check failed.",
@@ -31,6 +33,7 @@ def health_check():
         data={
             "status": "ok",
             "database": db_status,
+            "schema_ready": schema_ready,
             "environment": current_app.config.get("ENV_NAME", "unknown"),
             "timezone": current_app.config.get("TIMEZONE", "Asia/Kolkata"),
             "server_time_ist": business_now().isoformat(),

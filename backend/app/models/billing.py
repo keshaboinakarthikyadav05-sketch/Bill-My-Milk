@@ -256,3 +256,24 @@ class InvoiceFileRecord(db.Model):
     )
 
     bill = relationship("MonthlyBill", back_populates="invoice_file")
+
+
+class StoredFile(db.Model):
+    """PostgreSQL-backed private binary storage for generated PDF invoices and documents."""
+
+    __tablename__ = "stored_files"
+
+    id = db.Column(sa.Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    object_key = db.Column(sa.String(500), nullable=False, unique=True, index=True)
+    content_type = db.Column(sa.String(100), nullable=False, default="application/pdf")
+    file_size_bytes = db.Column(sa.Integer, nullable=False)
+    sha256_checksum = db.Column(sa.String(64), nullable=False)
+    content = db.Column(sa.LargeBinary, nullable=False)
+    created_at = db.Column(sa.DateTime(timezone=True), nullable=False, default=utc_now)
+    updated_at = db.Column(
+        sa.DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now
+    )
+
+    __table_args__ = (
+        sa.CheckConstraint("file_size_bytes > 0", name="positive_stored_file_size"),
+    )

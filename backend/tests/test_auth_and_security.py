@@ -200,3 +200,130 @@ def test_public_admin_setup_and_admin_self_creation_disabled(
     )
     assert toggle_resp.status_code == 403
     assert toggle_resp.get_json()["code"] == "MANAGER_ONLY"
+
+
+def test_production_cors_cookies_and_multi_role_login(
+    app, monkeypatch
+):
+    from app import create_app
+    from app.models.user import User
+    from app.utils.passwords import hash_password
+    from extensions import db
+
+    test_db_uri = app.config["SQLALCHEMY_DATABASE_URI"]
+    monkeypatch.setenv("FLASK_ENV", "production")
+    monkeypatch.setenv("DATABASE_URL", test_db_uri)
+    monkeypatch.setenv("SECRET_KEY", "x" * 64)
+    monkeypatch.setenv("JWT_SECRET_KEY", "y" * 64)
+    monkeypatch.delenv("STORAGE_BACKEND", raising=False)
+    monkeypatch.delenv("STORAGE_BUCKET", raising=False)
+    monkeypatch.delenv("STORAGE_ACCESS_KEY", raising=False)
+    monkeypatch.delenv("STORAGE_SECRET_KEY", raising=False)
+    monkeypatch.setenv("WHATSAPP_PROVIDER", "disabled")
+    monkeypatch.delenv("CORS_ORIGINS", raising=False)
+    monkeypatch.delenv("FRONTEND_URL", raising=False)
+
+    prod_app = create_app("production")
+    vercel_origin = "https://bill-my-milk-frontend.vercel.app"
+    assert prod_app.config["STORAGE_BACKEND"] == "postgres"
+    assert vercel_origin in prod_app.config["CORS_ORIGINS"]
+    assert prod_app.config["JWT_COOKIE_SECURE"] is True
+    assert prod_app.config["JWT_COOKIE_SAMESITE"] == "None"
+
+    with prod_app.app_context():
+        for uname, role in [
+            ("prod_manager", "manager"),
+            ("prod_admin", "admin"),
+            ("prod_staff", "staff"),
+            ("prod_cust", "customer"),
+        ]:
+            u = User(
+                username=uname,
+                display_name=uname,
+                email=f"{uname}@billmymilk.com",
+                role=role,
+                password_hash=hash_password("ProdPass123!"),
+                must_change_password=False,
+                is_active=True,
+            )
+            db.session.add(u)
+        db.session.commit()
+
+    prod_client = prod_app.test_client()
+
+    try:
+        # 1. Preflight CORS checks for standard and manager login endpoints
+        for route in ("/api/v1/auth/login", "/api/v1/auth/manager/login", "/api/v1/auth/refresh"):
+            preflight = prod_client.options(
+                route,
+                headers={
+                    "Origin": vercel_origin,
+                    "Access-Control-Request-Method": "POST",
+                    "Access-Control-Request-Headers": "Content-Type, Authorization, X-CSRF-TOKEN",
+                },
+            )
+            assert preflight.status_code in (200, 204)
+            assert preflight.headers.get("Access-Control-Allow-Origin") == vercel_origin
+            assert preflight.headers.get("Access-Control-Allow-Credentials") == "true"
+
+        # 2. Invalid credentials return clean JSON 401 with CORS headers
+        bad_login = prod_client.post(
+            "/api/v1/auth/login",
+            headers={"Origin": vercel_origin},
+            json={"username": "prod_admin", "password": "WrongPassword9", "portal": "standard"},
+        )
+        assert bad_login.status_code == 401
+        assert bad_login.headers.get("Access-Control-Allow-Origin") == vercel_origin
+        assert bad_login.headers.get("Access-Control-Allow-Credentials") == "true"
+        assert bad_login.get_json()["code"] == "INVALID_CREDENTIALS"
+
+        # 3. Valid Admin, Staff, Customer logins + Secure SameSite=None refresh cookie + refresh
+        for uname, expected_role in [
+            ("prod_admin", "admin"),
+            ("prod_staff", "staff"),
+            ("prod_cust", "customer"),
+        ]:
+            c = prod_app.test_client()
+            resp = c.post(
+                "/api/v1/auth/login",
+                headers={"Origin": vercel_origin},
+                json={"username": uname, "password": "ProdPass123!", "portal": "standard"},
+            )
+            assert resp.status_code == 200
+            assert resp.headers.get("Access-Control-Allow-Origin") == vercel_origin
+            assert resp.headers.get("Access-Control-Allow-Credentials") == "true"
+            cookies = [
+                h for h in resp.headers.getlist("Set-Cookie")
+                if h.startswith("billmymilk_refresh_token=")
+            ]
+            assert len(cookies) == 1
+            assert "HttpOnly" in cookies[0]
+            assert "Secure" in cookies[0]
+            assert "SameSite=None" in cookies[0]
+
+            body = resp.get_json()["data"]
+            assert body["user"]["role"] == expected_role
+            ref = c.post(
+                "/api/v1/auth/refresh",
+                headers={
+                    "Origin": vercel_origin,
+                    "X-CSRF-TOKEN": body["csrf_token"],
+                },
+            )
+            assert ref.status_code == 200
+            assert ref.get_json()["data"]["user"]["role"] == expected_role
+
+        # 4. Manager login works on /api/v1/auth/manager/login with Secure SameSite=None cookie
+        mc = prod_app.test_client()
+        mgr_resp = mc.post(
+            "/api/v1/auth/manager/login",
+            headers={"Origin": vercel_origin},
+            json={"username": "prod_manager@billmymilk.com", "password": "ProdPass123!", "portal": "manager"},
+        )
+        assert mgr_resp.status_code == 200
+        assert mgr_resp.headers.get("Access-Control-Allow-Origin") == vercel_origin
+        assert mgr_resp.get_json()["data"]["user"]["role"] == "manager"
+    finally:
+        with prod_app.app_context():
+            db.session.remove()
+            db.engine.dispose()

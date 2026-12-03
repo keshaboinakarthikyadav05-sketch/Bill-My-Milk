@@ -38,14 +38,34 @@ def _parse_csv(raw: str | None, default: list[str]) -> list[str]:
     return items or default
 
 
-def _build_cors_origins() -> list[str]:
-    frontend_url = os.environ.get("FRONTEND_URL", "http://localhost:5173").strip().rstrip("/")
-    origins = _parse_csv(
-        os.environ.get("CORS_ORIGINS"),
-        ["http://localhost:5173", "http://127.0.0.1:5173"],
+APPROVED_PRODUCTION_ORIGINS = [
+    "https://bill-my-milk-frontend.vercel.app",
+]
+
+
+def _build_cors_origins(*, include_production_defaults: bool = False) -> list[str]:
+    default_origins = (
+        list(APPROVED_PRODUCTION_ORIGINS)
+        if include_production_defaults
+        else ["http://localhost:5173", "http://127.0.0.1:5173"]
     )
+    raw_cors = os.environ.get("CORS_ORIGINS")
+    origins = _parse_csv(raw_cors, default_origins) if raw_cors else list(default_origins)
+
+    default_frontend = (
+        APPROVED_PRODUCTION_ORIGINS[0]
+        if include_production_defaults
+        else "http://localhost:5173"
+    )
+    frontend_url = (os.environ.get("FRONTEND_URL") or default_frontend).strip().rstrip("/")
     if frontend_url and frontend_url not in origins:
         origins.append(frontend_url)
+
+    if include_production_defaults:
+        for required_origin in APPROVED_PRODUCTION_ORIGINS:
+            if required_origin not in origins:
+                origins.append(required_origin)
+
     return origins
 
 
@@ -92,7 +112,10 @@ class BaseConfig:
 
     # CORS
     FRONTEND_URL = os.environ.get("FRONTEND_URL", "http://localhost:5173").strip().rstrip("/")
-    CORS_ORIGINS = _build_cors_origins()
+    CORS_ORIGINS = _build_cors_origins(
+        include_production_defaults=os.environ.get("FLASK_ENV", "development").lower()
+        == "production"
+    )
 
     # Rate Limiting & Account Lockout
     RATELIMIT_STORAGE_URI = os.environ.get("RATELIMIT_STORAGE_URI", "memory://")
@@ -100,8 +123,11 @@ class BaseConfig:
     LOGIN_MAX_ATTEMPTS = int(os.environ.get("LOGIN_MAX_ATTEMPTS", "5"))
     LOGIN_LOCKOUT_MINUTES = int(os.environ.get("LOGIN_LOCKOUT_MINUTES", "15"))
 
-    # Private Invoice Storage
+    # Private Invoice Storage ("postgres" recommended free prod, "s3" optional, "local_private" dev only)
     STORAGE_BACKEND = os.environ.get("STORAGE_BACKEND", "local_private").lower()
+    MAX_DB_FILE_SIZE_BYTES = int(
+        os.environ.get("MAX_DB_FILE_SIZE_BYTES", str(5 * 1024 * 1024))
+    )
     LOCAL_PRIVATE_STORAGE_DIR = os.environ.get(
         "LOCAL_PRIVATE_STORAGE_DIR",
         str(BASE_DIR / "private_storage"),
@@ -188,6 +214,7 @@ class ProductionConfig(BaseConfig):
     # Vercel frontend -> Render backend requires SameSite=None over HTTPS for cross-site refresh cookies
     JWT_COOKIE_SAMESITE = os.environ.get("JWT_COOKIE_SAMESITE", "None")
     WHATSAPP_PROVIDER = os.environ.get("WHATSAPP_PROVIDER", "disabled").lower()
+    STORAGE_BACKEND = os.environ.get("STORAGE_BACKEND", "postgres").lower()
     MANAGER_INITIAL_USERNAME = os.environ.get("MANAGER_INITIAL_USERNAME", "")
     MANAGER_INITIAL_EMAIL = os.environ.get("MANAGER_INITIAL_EMAIL", "")
     ADMIN_INITIAL_PASSWORD = ""
@@ -222,21 +249,30 @@ class ProductionConfig(BaseConfig):
         if not samesite:
             raise RuntimeError("JWT_COOKIE_SAMESITE must be one of None, Lax, or Strict.")
 
-        storage_backend = os.environ.get("STORAGE_BACKEND", "s3").lower()
-        if storage_backend not in {"s3"}:
+        storage_backend = (os.environ.get("STORAGE_BACKEND") or "postgres").strip().lower()
+        if storage_backend == "local_private":
             raise RuntimeError(
-                "Production must use durable private object storage (STORAGE_BACKEND=s3)."
+                "STORAGE_BACKEND='local_private' uses local disk, which is ephemeral on Render. Use STORAGE_BACKEND='postgres' (or 's3') in production."
             )
-        for key in ("STORAGE_BUCKET", "STORAGE_ACCESS_KEY", "STORAGE_SECRET_KEY"):
-            if not os.environ.get(key):
-                raise RuntimeError(f"{key} is required when STORAGE_BACKEND=s3 in production.")
+        if storage_backend not in {"postgres", "s3"}:
+            raise RuntimeError(
+                "Production STORAGE_BACKEND must be 'postgres' (PostgreSQL durable storage) or 's3'."
+            )
+        if storage_backend == "s3":
+            for key in ("STORAGE_BUCKET", "STORAGE_ACCESS_KEY", "STORAGE_SECRET_KEY"):
+                if not os.environ.get(key):
+                    raise RuntimeError(f"{key} is required when STORAGE_BACKEND=s3 in production.")
 
         return {
             "SQLALCHEMY_DATABASE_URI": database_url,
             "SECRET_KEY": secret_key,
             "JWT_SECRET_KEY": jwt_secret,
-            "CORS_ORIGINS": _build_cors_origins(),
-            "FRONTEND_URL": os.environ.get("FRONTEND_URL", cls.FRONTEND_URL).strip().rstrip("/"),
+            "CORS_ORIGINS": _build_cors_origins(include_production_defaults=True),
+            "FRONTEND_URL": (
+                os.environ.get("FRONTEND_URL") or APPROVED_PRODUCTION_ORIGINS[0]
+            )
+            .strip()
+            .rstrip("/"),
             "STORAGE_BACKEND": storage_backend,
             "WHATSAPP_PROVIDER": whatsapp_provider,
             "JWT_COOKIE_SAMESITE": samesite,
