@@ -1,0 +1,16 @@
+{
+  "name": "Bill My Milk",
+  "short_name": "Bill My Milk",
+  "description": "Smart Milk Billing & Delivery Management",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#F8FAFC",
+  "theme_color": "#13603E",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}

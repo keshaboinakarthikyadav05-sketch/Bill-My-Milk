@@ -1,0 +1,4 @@
+import React from 'react';
+import { Navigate } from 'react-router-dom';
+
+export const AdminSetupPage: React.FC = () => <Navigate to="/manager/login" replace />;

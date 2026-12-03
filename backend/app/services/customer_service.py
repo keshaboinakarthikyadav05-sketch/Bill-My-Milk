@@ -1,0 +1,547 @@
+from datetime import date
+from decimal import Decimal
+import uuid
+import sqlalchemy as sa
+from extensions import db
+from app.models.billing import MonthlyBill, Payment
+from app.models.dairy import (
+    Customer,
+    MilkPriceHistory,
+    MilkType,
+    StaffAssignment,
+    StaffProfile,
+)
+from app.models.delivery import DailyConsumption
+from app.models.user import User, UserSession
+from app.services.audit_service import record_audit_log
+from app.services.price_service import get_current_price_record, get_effective_price
+from app.utils.money import quantize_money, to_decimal
+from app.utils.passwords import (
+    generate_customer_initial_password,
+    generate_secure_temp_password,
+    hash_password,
+)
+from app.utils.timezone import business_today, utc_now
+from app.utils.validators import is_valid_phone, normalize_phone
+
+
+def _next_customer_code() -> str:
+    existing_codes = db.session.scalars(sa.select(Customer.customer_code)).all()
+    max_num = 0
+    for code in existing_codes:
+        if code and code.startswith("CUST-"):
+            suffix = code.split("-", 1)[1]
+            if suffix.isdigit():
+                max_num = max(max_num, int(suffix))
+    return f"CUST-{max_num + 1:04d}"
+
+
+def compute_customer_outstanding_balance(customer: Customer) -> Decimal:
+    """
+    Ledger invariant:
+    outstanding = opening_balance + sum(current bills' (milk_charges + adjustments_amount)) - sum(valid payments)
+    """
+    billed_total = db.session.scalar(
+        sa.select(
+            sa.func.coalesce(
+                sa.func.sum(MonthlyBill.milk_charges + MonthlyBill.adjustments_amount),
+                0,
+            )
+        ).where(
+            MonthlyBill.customer_id == customer.id,
+            MonthlyBill.is_current.is_(True),
+        )
+    )
+    paid_total = db.session.scalar(
+        sa.select(sa.func.coalesce(sa.func.sum(Payment.amount), 0)).where(
+            Payment.customer_id == customer.id,
+            Payment.is_voided.is_(False),
+        )
+    )
+    return quantize_money(
+        to_decimal(customer.opening_balance)
+        + to_decimal(billed_total)
+        - to_decimal(paid_total)
+    )
+
+
+def get_active_staff_assignment(customer_id: uuid.UUID) -> StaffAssignment | None:
+    return db.session.scalar(
+        sa.select(StaffAssignment).where(
+            StaffAssignment.customer_id == customer_id,
+            StaffAssignment.is_active.is_(True),
+        )
+    )
+
+
+def serialize_customer(
+    customer: Customer,
+    *,
+    include_balance: bool = True,
+    target_date: date | None = None,
+) -> dict:
+    ref_date = target_date or business_today()
+    effective_price = get_effective_price(customer.id, ref_date)
+    if effective_price is None:
+        current_price_rec = get_current_price_record(customer.id)
+        effective_price = (
+            quantize_money(current_price_rec.price_per_litre)
+            if current_price_rec
+            else Decimal("0.00")
+        )
+
+    assignment = get_active_staff_assignment(customer.id)
+    staff_data = None
+    if assignment and assignment.staff:
+        staff_data = {
+            "id": str(assignment.staff.id),
+            "full_name": assignment.staff.full_name,
+            "phone": assignment.staff.phone,
+            "assigned_area": assignment.staff.assigned_area,
+        }
+
+    data = {
+        "id": str(customer.id),
+        "user_id": str(customer.user_id),
+        "customer_code": customer.customer_code,
+        "username": customer.user.username if customer.user else customer.whatsapp_number,
+        "full_name": customer.full_name,
+        "whatsapp_number": customer.whatsapp_number,
+        "alternate_phone": customer.alternate_phone,
+        "address": customer.address,
+        "area": customer.area,
+        "milk_type_id": str(customer.milk_type_id),
+        "milk_type": customer.milk_type.to_dict() if customer.milk_type else None,
+        "current_price_per_litre": f"{effective_price:.2f}",
+        "service_start_date": customer.service_start_date.isoformat(),
+        "service_end_date": (
+            customer.service_end_date.isoformat() if customer.service_end_date else None
+        ),
+        "morning_enabled": customer.morning_enabled,
+        "evening_enabled": customer.evening_enabled,
+        "is_active": customer.is_active,
+        "is_deleted": bool(customer.is_deleted),
+        "deleted_at": customer.deleted_at.isoformat() if customer.deleted_at else None,
+        "deletion_reason": customer.deletion_reason,
+        "whatsapp_opt_in": customer.whatsapp_opt_in,
+        "opening_balance": f"{customer.opening_balance:.2f}",
+        "notes": customer.notes,
+        "assigned_staff": staff_data,
+        "must_change_password": (
+            customer.user.must_change_password if customer.user else False
+        ),
+        "created_at": customer.created_at.isoformat() if customer.created_at else None,
+    }
+    if include_balance:
+        data["outstanding_balance"] = f"{compute_customer_outstanding_balance(customer):.2f}"
+    return data
+
+
+def create_customer(payload: dict, actor_user_id: uuid.UUID) -> tuple[Customer, str]:
+    whatsapp = normalize_phone(payload["whatsapp_number"])
+    if not is_valid_phone(whatsapp):
+        raise ValueError("WhatsApp number must contain 10 to 15 digits.")
+
+    alt_phone = normalize_phone(payload.get("alternate_phone")) or None
+    if alt_phone and not is_valid_phone(alt_phone):
+        raise ValueError("Alternate phone number must contain 10 to 15 digits.")
+
+    milk_type = db.session.get(MilkType, payload["milk_type_id"])
+    if milk_type is None or not milk_type.is_active:
+        raise ValueError("Selected milk type does not exist or is inactive.")
+
+    existing_cust = db.session.scalar(
+        sa.select(Customer).where(Customer.whatsapp_number == whatsapp)
+    )
+    if existing_cust is not None:
+        if existing_cust.is_deleted:
+            raise ValueError(
+                f"An archived customer ({existing_cust.customer_code} - {existing_cust.full_name}) already uses this WhatsApp number. Restore the archived customer instead."
+            )
+        raise ValueError("A customer with this WhatsApp number already exists.")
+
+    existing_user = db.session.scalar(
+        sa.select(User).where(sa.func.lower(User.username) == whatsapp.lower())
+    )
+    if existing_user is not None:
+        raise ValueError("Username (WhatsApp number) is already registered.")
+
+    staff_profile = None
+    if payload.get("assigned_staff_id"):
+        staff_profile = db.session.get(StaffProfile, payload["assigned_staff_id"])
+        if staff_profile is None or not staff_profile.is_active:
+            raise ValueError("Assigned staff member does not exist or is inactive.")
+
+    temp_password = generate_customer_initial_password(payload["full_name"], whatsapp)
+    user = User(
+        username=whatsapp,
+        display_name=payload["full_name"].strip(),
+        role="customer",
+        password_hash=hash_password(temp_password),
+        must_change_password=True,
+        is_active=payload.get("is_active", True),
+    )
+    db.session.add(user)
+    db.session.flush()
+
+    customer = Customer(
+        user_id=user.id,
+        customer_code=_next_customer_code(),
+        full_name=payload["full_name"].strip(),
+        whatsapp_number=whatsapp,
+        alternate_phone=alt_phone,
+        address=payload["address"].strip(),
+        area=(payload.get("area") or "").strip() or None,
+        milk_type_id=milk_type.id,
+        service_start_date=payload["service_start_date"],
+        service_end_date=payload.get("service_end_date"),
+        morning_enabled=payload.get("morning_enabled", True),
+        evening_enabled=payload.get("evening_enabled", False),
+        is_active=payload.get("is_active", True),
+        whatsapp_opt_in=payload.get("whatsapp_opt_in", True),
+        opening_balance=quantize_money(payload.get("opening_balance", "0.00")),
+        notes=payload.get("notes"),
+    )
+    db.session.add(customer)
+    db.session.flush()
+
+    price = quantize_money(payload["price_per_litre"])
+    price_history = MilkPriceHistory(
+        customer_id=customer.id,
+        price_per_litre=price,
+        effective_from=customer.service_start_date,
+        effective_to=None,
+        created_by_user_id=actor_user_id,
+        reason="Initial rate on customer registration",
+    )
+    db.session.add(price_history)
+
+    if staff_profile is not None:
+        assignment = StaffAssignment(
+            customer_id=customer.id,
+            staff_id=staff_profile.id,
+            assigned_by_user_id=actor_user_id,
+            effective_from=customer.service_start_date,
+            is_active=True,
+            notes="Initial staff assignment",
+        )
+        db.session.add(assignment)
+
+    record_audit_log(
+        action="customer.created",
+        entity_type="customer",
+        entity_id=str(customer.id),
+        actor_user_id=actor_user_id,
+        after_state={
+            "customer_code": customer.customer_code,
+            "full_name": customer.full_name,
+            "whatsapp_number": customer.whatsapp_number,
+            "milk_type_id": str(customer.milk_type_id),
+            "price_per_litre": f"{price:.2f}",
+        },
+    )
+    db.session.commit()
+    return customer, temp_password
+
+
+def update_customer(
+    customer: Customer, payload: dict, actor_user_id: uuid.UUID
+) -> Customer:
+    before = {
+        "full_name": customer.full_name,
+        "whatsapp_number": customer.whatsapp_number,
+        "address": customer.address,
+        "area": customer.area,
+        "milk_type_id": str(customer.milk_type_id),
+        "morning_enabled": customer.morning_enabled,
+        "evening_enabled": customer.evening_enabled,
+        "is_active": customer.is_active,
+        "service_start_date": customer.service_start_date.isoformat(),
+        "service_end_date": (
+            customer.service_end_date.isoformat() if customer.service_end_date else None
+        ),
+    }
+
+    if "whatsapp_number" in payload:
+        whatsapp = normalize_phone(payload["whatsapp_number"])
+        if not is_valid_phone(whatsapp):
+            raise ValueError("WhatsApp number must contain 10 to 15 digits.")
+        if whatsapp != customer.whatsapp_number:
+            dup_cust = db.session.scalar(
+                sa.select(Customer).where(
+                    Customer.whatsapp_number == whatsapp, Customer.id != customer.id
+                )
+            )
+            dup_user = db.session.scalar(
+                sa.select(User).where(
+                    sa.func.lower(User.username) == whatsapp.lower(),
+                    User.id != customer.user_id,
+                )
+            )
+            if dup_cust or dup_user:
+                raise ValueError("WhatsApp number is already used by another account.")
+            customer.whatsapp_number = whatsapp
+            if customer.user:
+                customer.user.username = whatsapp
+
+    if "alternate_phone" in payload:
+        alt = normalize_phone(payload.get("alternate_phone")) or None
+        if alt and not is_valid_phone(alt):
+            raise ValueError("Alternate phone must contain 10 to 15 digits.")
+        customer.alternate_phone = alt
+
+    if "full_name" in payload:
+        customer.full_name = payload["full_name"].strip()
+        if customer.user:
+            customer.user.display_name = customer.full_name
+
+    if "address" in payload:
+        customer.address = payload["address"].strip()
+    if "area" in payload:
+        customer.area = (payload.get("area") or "").strip() or None
+    if "milk_type_id" in payload:
+        mt = db.session.get(MilkType, payload["milk_type_id"])
+        if mt is None or not mt.is_active:
+            raise ValueError("Selected milk type is invalid or inactive.")
+        customer.milk_type_id = mt.id
+
+    new_start = payload.get("service_start_date", customer.service_start_date)
+    new_end = payload.get("service_end_date", customer.service_end_date)
+    if "service_end_date" in payload and payload["service_end_date"] is None:
+        new_end = None
+    if new_end and new_end < new_start:
+        raise ValueError("Service end date cannot be earlier than service start date.")
+    customer.service_start_date = new_start
+    customer.service_end_date = new_end
+
+    if "morning_enabled" in payload:
+        customer.morning_enabled = payload["morning_enabled"]
+    if "evening_enabled" in payload:
+        customer.evening_enabled = payload["evening_enabled"]
+    if not customer.morning_enabled and not customer.evening_enabled:
+        raise ValueError("At least one session (morning or evening) must remain enabled.")
+
+    if "whatsapp_opt_in" in payload:
+        customer.whatsapp_opt_in = payload["whatsapp_opt_in"]
+    if "notes" in payload:
+        customer.notes = payload.get("notes")
+    if "is_active" in payload:
+        customer.is_active = payload["is_active"]
+        if customer.user:
+            customer.user.is_active = payload["is_active"]
+            if not payload["is_active"]:
+                db.session.execute(
+                    sa.update(UserSession)
+                    .where(
+                        UserSession.user_id == customer.user.id,
+                        UserSession.revoked_at.is_(None),
+                    )
+                    .values(revoked_at=utc_now())
+                )
+
+    after = {
+        "full_name": customer.full_name,
+        "whatsapp_number": customer.whatsapp_number,
+        "address": customer.address,
+        "area": customer.area,
+        "milk_type_id": str(customer.milk_type_id),
+        "morning_enabled": customer.morning_enabled,
+        "evening_enabled": customer.evening_enabled,
+        "is_active": customer.is_active,
+        "service_start_date": customer.service_start_date.isoformat(),
+        "service_end_date": (
+            customer.service_end_date.isoformat() if customer.service_end_date else None
+        ),
+    }
+
+    record_audit_log(
+        action="customer.updated",
+        entity_type="customer",
+        entity_id=str(customer.id),
+        actor_user_id=actor_user_id,
+        before_state=before,
+        after_state=after,
+    )
+    db.session.commit()
+    return customer
+
+
+def reset_customer_password(
+    customer: Customer,
+    actor_user_id: uuid.UUID,
+    new_password: str | None = None,
+    require_change_on_login: bool = True,
+) -> str:
+    temp_pw = new_password or generate_secure_temp_password(10)
+    user = customer.user
+    now = utc_now()
+    user.password_hash = hash_password(temp_pw)
+    user.must_change_password = require_change_on_login
+    user.password_changed_at = now
+    user.failed_login_attempts = 0
+    user.locked_until = None
+
+    db.session.execute(
+        sa.update(UserSession)
+        .where(UserSession.user_id == user.id, UserSession.revoked_at.is_(None))
+        .values(revoked_at=now)
+    )
+    record_audit_log(
+        action="customer.password_reset",
+        entity_type="customer",
+        entity_id=str(customer.id),
+        actor_user_id=actor_user_id,
+    )
+    db.session.commit()
+    return temp_pw
+
+
+def get_customer_deletion_summary(customer: Customer) -> dict:
+    deliveries_count = (
+        db.session.scalar(
+            sa.select(sa.func.count(DailyConsumption.id)).where(
+                DailyConsumption.customer_id == customer.id
+            )
+        )
+        or 0
+    )
+    invoices_count = (
+        db.session.scalar(
+            sa.select(sa.func.count(MonthlyBill.id)).where(
+                MonthlyBill.customer_id == customer.id
+            )
+        )
+        or 0
+    )
+    payments_count = (
+        db.session.scalar(
+            sa.select(sa.func.count(Payment.id)).where(
+                Payment.customer_id == customer.id
+            )
+        )
+        or 0
+    )
+    outstanding = compute_customer_outstanding_balance(customer)
+    return {
+        "customer_id": str(customer.id),
+        "customer_code": customer.customer_code,
+        "full_name": customer.full_name,
+        "whatsapp_number": customer.whatsapp_number,
+        "is_active": customer.is_active,
+        "is_deleted": bool(customer.is_deleted),
+        "deliveries_count": int(deliveries_count),
+        "invoices_count": int(invoices_count),
+        "payments_count": int(payments_count),
+        "outstanding_balance": f"{outstanding:.2f}",
+        "financial_records_preserved": True,
+        "deletion_mode": "soft_archive",
+    }
+
+
+def soft_delete_customer(
+    customer: Customer, actor_user_id: uuid.UUID, reason: str | None = None
+) -> dict:
+    if customer.is_deleted:
+        raise ValueError("Customer has already been archived/deleted.")
+
+    now = utc_now()
+    today = business_today()
+    clean_reason = (reason or "").strip() or "Archived by administrator"
+
+    before_state = {
+        "is_active": customer.is_active,
+        "is_deleted": bool(customer.is_deleted),
+        "service_end_date": (
+            customer.service_end_date.isoformat() if customer.service_end_date else None
+        ),
+    }
+
+    customer.is_deleted = True
+    customer.is_active = False
+    customer.deleted_at = now
+    customer.deleted_by_user_id = actor_user_id
+    customer.deletion_reason = clean_reason
+    if customer.service_end_date is None or customer.service_end_date > today:
+        customer.service_end_date = max(customer.service_start_date, today)
+
+    # Deactivate active route assignments so staff no longer see this customer
+    active_assignments = db.session.scalars(
+        sa.select(StaffAssignment).where(
+            StaffAssignment.customer_id == customer.id,
+            StaffAssignment.is_active.is_(True),
+        )
+    ).all()
+    for assignment in active_assignments:
+        assignment.is_active = False
+        assignment.effective_to = max(assignment.effective_from, today)
+
+    if customer.user:
+        customer.user.is_active = False
+        db.session.execute(
+            sa.update(UserSession)
+            .where(
+                UserSession.user_id == customer.user.id,
+                UserSession.revoked_at.is_(None),
+            )
+            .values(revoked_at=now)
+        )
+
+    summary = get_customer_deletion_summary(customer)
+    record_audit_log(
+        action="customer.soft_deleted",
+        entity_type="customer",
+        entity_id=str(customer.id),
+        actor_user_id=actor_user_id,
+        reason=clean_reason,
+        before_state=before_state,
+        after_state={
+            "is_active": False,
+            "is_deleted": True,
+            "deleted_at": now.isoformat(),
+            "deliveries_preserved": summary["deliveries_count"],
+            "invoices_preserved": summary["invoices_count"],
+            "payments_preserved": summary["payments_count"],
+        },
+    )
+    db.session.commit()
+    return summary
+
+
+def restore_customer(
+    customer: Customer, actor_user_id: uuid.UUID, *, reactivate: bool = True
+) -> Customer:
+    if not customer.is_deleted:
+        raise ValueError("Customer is not deleted/archived.")
+
+    before_state = {
+        "is_deleted": True,
+        "deleted_at": customer.deleted_at.isoformat() if customer.deleted_at else None,
+        "deletion_reason": customer.deletion_reason,
+        "is_active": customer.is_active,
+    }
+
+    customer.is_deleted = False
+    customer.deleted_at = None
+    customer.deleted_by_user_id = None
+    customer.deletion_reason = None
+    customer.is_active = bool(reactivate)
+    if customer.service_end_date and customer.service_end_date <= business_today():
+        customer.service_end_date = None
+
+    if customer.user:
+        customer.user.is_active = bool(reactivate)
+
+    record_audit_log(
+        action="customer.restored",
+        entity_type="customer",
+        entity_id=str(customer.id),
+        actor_user_id=actor_user_id,
+        before_state=before_state,
+        after_state={
+            "is_deleted": False,
+            "is_active": customer.is_active,
+        },
+        reason="Restored from archived customers",
+    )
+    db.session.commit()
+    return customer

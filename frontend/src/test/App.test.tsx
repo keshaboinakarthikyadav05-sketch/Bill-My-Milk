@@ -1,0 +1,301 @@
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { describe, expect, it, vi, beforeEach } from 'vitest';
+import { MemoryRouter } from 'react-router-dom';
+import { App } from '../App';
+import { DailyConsumptionTable } from '../components/history/DailyConsumptionTable';
+import { PreviousDuesCard } from '../components/history/PreviousDuesCard';
+import { AuthProvider } from '../context/AuthContext';
+import { ToastProvider } from '../context/ToastContext';
+import { ManagerDashboardPage } from '../pages/manager/ManagerDashboardPage';
+import {
+  api,
+  clearSessionTokens,
+  CSRF_STORAGE_KEY,
+  hasStoredSessionHint,
+  refreshAccessTokenDetailed,
+  setSessionTokens,
+} from '../services/api';
+import { formatINR, formatLitres } from '../utils/format';
+
+describe('Bill My Milk formatting utilities', () => {
+  it('formats Indian Rupees accurately', () => {
+    expect(formatINR('123456.7')).toContain('1,23,456.70');
+    expect(formatINR(0)).toContain('0.00');
+  });
+
+  it('formats millilitres and litres to 3 decimal places', () => {
+    expect(formatLitres(1500, true)).toBe('1.500 L');
+    expect(formatLitres('2.25')).toBe('2.250 L');
+  });
+});
+
+describe('LoginPage & ManagerPortal validation, branding, and session persistence', () => {
+  beforeEach(() => {
+    clearSessionTokens();
+    vi.restoreAllMocks();
+  });
+
+  it('renders Bill My Milk sign in screen with Manager Login link and validates submission', async () => {
+    window.history.pushState({}, '', '/login');
+    render(<App />);
+    expect(await screen.findByText(/Sign in to Bill My Milk/i)).toBeInTheDocument();
+    expect(screen.getAllByText(/Smart Milk Billing & Delivery Management/i).length).toBeGreaterThanOrEqual(1);
+
+    const managerLink = screen.getByRole('link', { name: /Manager Login/i });
+    expect(managerLink).toHaveAttribute('href', '/manager/login');
+
+    const submitBtn = screen.getByRole('button', { name: /sign in/i });
+    await userEvent.click(submitBtn);
+
+    expect(
+      await screen.findByText(/Username, email, or WhatsApp number is required/i)
+    ).toBeInTheDocument();
+    expect(await screen.findByText(/Password is required/i)).toBeInTheDocument();
+  });
+
+  it('renders dedicated Manager Login portal with password visibility toggle and validation', async () => {
+    window.history.pushState({}, '', '/manager/login');
+    render(<App />);
+    expect(await screen.findByRole('heading', { name: /Manager Login/i })).toBeInTheDocument();
+    expect(screen.getByText(/Authorized Manager Governance Portal Only/i)).toBeInTheDocument();
+
+    const pwInput = screen.getByLabelText(/^Password$/i) as HTMLInputElement;
+    expect(pwInput.type).toBe('password');
+    const toggleBtn = screen.getByRole('button', { name: /Show password/i });
+    await userEvent.click(toggleBtn);
+    expect(pwInput.type).toBe('text');
+
+    const submitBtn = screen.getByRole('button', { name: /Sign In to Manager Portal/i });
+    await userEvent.click(submitBtn);
+    expect(
+      await screen.findByText(/Manager email or username is required/i)
+    ).toBeInTheDocument();
+  });
+
+  it('preserves session hint across network error and clears only on genuine 401/403', async () => {
+    setSessionTokens('mem-token', 'csrf-token-123');
+    expect(localStorage.getItem(CSRF_STORAGE_KEY)).toBe('csrf-token-123');
+    expect(hasStoredSessionHint()).toBe(true);
+
+    const axiosMod = await import('axios');
+    const spy = vi.spyOn(axiosMod.default, 'post').mockRejectedValueOnce(
+      Object.assign(new Error('Network Error'), { isAxiosError: true })
+    );
+
+    const netRes = await refreshAccessTokenDetailed();
+    expect(netRes.status).toBe('network_error');
+    expect(hasStoredSessionHint()).toBe(true);
+
+    spy.mockRejectedValueOnce(
+      Object.assign(new Error('Unauthorized'), {
+        isAxiosError: true,
+        response: { status: 401, data: { code: 'SESSION_REVOKED' } },
+      })
+    );
+    const authRes = await refreshAccessTokenDetailed();
+    expect(authRes.status).toBe('unauthenticated');
+    expect(hasStoredSessionHint()).toBe(false);
+  });
+});
+
+describe('Customer monthly history components', () => {
+  it('renders Delivered, Not Taken, and Missing day states and accurate previous dues', async () => {
+    const onCorrect = vi.fn();
+    render(
+      <MemoryRouter>
+        <div>
+          <PreviousDuesCard
+            balance={{
+              year: 2026,
+              month: 2,
+              period_label: 'February 2026',
+              opening_balance_total: '100.00',
+              unpaid_opening_balance: '0.00',
+              previous_month: {
+                year: 2026,
+                month: 1,
+                label: 'January 2026',
+                status: 'billed',
+                invoice_number: 'DF-2026-0001',
+                payment_status: 'partially_paid',
+                billed_amount: '120.00',
+                paid_amount: '40.00',
+                due_amount: '80.00',
+                unbilled_charges: '0.00',
+              },
+              earlier_prior_dues: '0.00',
+              total_prior_dues: '80.00',
+              prior_unbilled_accrued: '0.00',
+              selected_month: {
+                has_bill: false,
+                bill_id: null,
+                invoice_number: null,
+                bill_status: 'unbilled',
+                payment_status: 'unbilled',
+                milk_charges: '90.00',
+                live_accrued_charges: '90.00',
+                adjustments_amount: '0.00',
+                own_charges: '90.00',
+                paid_allocated: '0.00',
+                own_due: '90.00',
+              },
+              payments_in_month: '0.00',
+              unallocated_advance: '0.00',
+              net_payable: '170.00',
+              overall_outstanding_balance: '170.00',
+            }}
+          />
+          <DailyConsumptionTable
+            canCorrect
+            onCorrectDelivery={onCorrect}
+            days={[
+              {
+                date: '2026-02-01',
+                day: 1,
+                weekday: 'Sun',
+                in_service: true,
+                is_future: false,
+                morning_state: 'delivered',
+                evening_state: 'not_scheduled',
+                morning: {
+                  id: 'del-1',
+                  customer_id: 'c-1',
+                  customer_name: 'Vikram Patel',
+                  customer_code: 'CUST-0001',
+                  area: 'North',
+                  staff_id: 's-1',
+                  staff_name: 'Ramesh',
+                  delivery_date: '2026-02-01',
+                  session: 'morning',
+                  status: 'delivered',
+                  quantity_ml: 1500,
+                  quantity_litres: '1.500',
+                  applicable_price_per_litre: '60.00',
+                  charge: '90.00',
+                  notes: null,
+                  is_corrected: false,
+                  correction_reason: null,
+                  corrected_at: null,
+                  created_at: null,
+                },
+                evening: null,
+                day_total_ml: 1500,
+                day_total_litres: '1.500',
+                effective_price_per_litre: '60.00',
+                day_charge: '90.00',
+                has_correction: false,
+              },
+              {
+                date: '2026-02-02',
+                day: 2,
+                weekday: 'Mon',
+                in_service: true,
+                is_future: false,
+                morning_state: 'not_taken',
+                evening_state: 'not_scheduled',
+                morning: null,
+                evening: null,
+                day_total_ml: 0,
+                day_total_litres: '0.000',
+                effective_price_per_litre: '60.00',
+                day_charge: '0.00',
+                has_correction: false,
+              },
+              {
+                date: '2026-02-03',
+                day: 3,
+                weekday: 'Tue',
+                in_service: true,
+                is_future: false,
+                morning_state: 'missing',
+                evening_state: 'not_scheduled',
+                morning: null,
+                evening: null,
+                day_total_ml: 0,
+                day_total_litres: '0.000',
+                effective_price_per_litre: '60.00',
+                day_charge: '0.00',
+                has_correction: false,
+              },
+            ]}
+          />
+        </div>
+      </MemoryRouter>
+    );
+
+    expect(screen.getByText(/January 2026 Due/i)).toBeInTheDocument();
+    expect(screen.getByText(/DF-2026-0001/i)).toBeInTheDocument();
+    expect(screen.getAllByText(/80\.00/).length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText(/Not Taken/i)).toBeInTheDocument();
+    expect(screen.getByText(/Missing/i)).toBeInTheDocument();
+    expect(screen.getAllByText(/1\.500 L/).length).toBeGreaterThanOrEqual(1);
+
+    const editBtn = screen.getByTitle('Edit / Correct delivery');
+    fireEvent.click(editBtn);
+    await waitFor(() => expect(onCorrect).toHaveBeenCalledTimes(1));
+  });
+});
+
+describe('ManagerDashboardPage admin-only governance portal', () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('displays admin governance stats without dairy business data and validates Create Admin modal', async () => {
+    vi.spyOn(api, 'get').mockImplementation(async (url: string) => {
+      if (url.startsWith('/manager/dashboard')) {
+        return {
+          data: {
+            data: {
+              stats: { total_admins: 2, active_admins: 1, inactive_admins: 1 },
+              recent_activities: [],
+            },
+          },
+        } as never;
+      }
+      if (url.startsWith('/manager/admins')) {
+        return {
+          data: { data: [], meta: { page: 1, per_page: 10, total: 0 } },
+        } as never;
+      }
+      if (url.startsWith('/manager/activity-logs')) {
+        return {
+          data: { data: [], meta: { page: 1, per_page: 10, total: 0 } },
+        } as never;
+      }
+      throw new Error(`Unexpected GET ${url}`);
+    });
+
+    render(
+      <MemoryRouter>
+        <ToastProvider>
+          <AuthProvider>
+            <ManagerDashboardPage />
+          </AuthProvider>
+        </ToastProvider>
+      </MemoryRouter>
+    );
+
+    expect(await screen.findByText(/Manager Authorization Portal/i)).toBeInTheDocument();
+    expect(screen.getByText(/Total Admin Accounts/i)).toBeInTheDocument();
+    expect(screen.getByText(/^Active Admins$/i)).toBeInTheDocument();
+    expect(screen.getByText(/^Inactive Admins$/i)).toBeInTheDocument();
+    expect(screen.queryByText(/Today's Delivery/i)).not.toBeInTheDocument();
+
+    const createBtn = screen.getAllByRole('button', { name: /Create Admin Account/i })[0];
+    await userEvent.click(createBtn);
+
+    expect(await screen.findByText(/Provision an authorized Administrator login for Bill My Milk/i)).toBeInTheDocument();
+
+    await userEvent.type(screen.getByPlaceholderText('Karthik Yadav'), 'New Admin');
+    await userEvent.type(screen.getByPlaceholderText('karthik.admin'), 'new_admin');
+    await userEvent.type(screen.getByPlaceholderText('admin@example.com'), 'newadmin@billmymilk.com');
+    await userEvent.type(screen.getByPlaceholderText('9876543210'), '9876543210');
+    await userEvent.type(screen.getByPlaceholderText(/8\+ chars, letters & numbers/i), 'AdminPass123');
+    await userEvent.type(screen.getByPlaceholderText('Re-enter password'), 'DifferentPass123');
+
+    await userEvent.click(screen.getByRole('button', { name: /^Create Admin$/i }));
+    expect(await screen.findByText(/Passwords do not match/i)).toBeInTheDocument();
+  });
+});

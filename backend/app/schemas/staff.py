@@ -1,0 +1,36 @@
+from marshmallow import Schema, fields, validate
+
+
+class StaffCreateSchema(Schema):
+    full_name = fields.String(required=True, validate=validate.Length(min=2, max=120))
+    username = fields.String(required=True, validate=validate.Length(min=3, max=80))
+    phone = fields.String(required=True, validate=validate.Length(min=10, max=20))
+    address = fields.String(required=False, allow_none=True, validate=validate.Length(max=500))
+    assigned_area = fields.String(
+        required=False, allow_none=True, validate=validate.Length(max=120)
+    )
+    joining_date = fields.Date(required=True)
+    is_active = fields.Boolean(load_default=True)
+    can_record_payments = fields.Boolean(load_default=False)
+    initial_password = fields.String(
+        required=False, allow_none=True, validate=validate.Length(min=8, max=128)
+    )
+
+
+class StaffUpdateSchema(Schema):
+    full_name = fields.String(validate=validate.Length(min=2, max=120))
+    phone = fields.String(validate=validate.Length(min=10, max=20))
+    address = fields.String(allow_none=True, validate=validate.Length(max=500))
+    assigned_area = fields.String(allow_none=True, validate=validate.Length(max=120))
+    joining_date = fields.Date()
+    is_active = fields.Boolean()
+    can_record_payments = fields.Boolean()
+
+
+class StaffAssignCustomersSchema(Schema):
+    staff_id = fields.UUID(required=True)
+    customer_ids = fields.List(
+        fields.UUID(), required=True, validate=validate.Length(min=1, max=200)
+    )
+    effective_from = fields.Date(required=False, allow_none=True)
+    notes = fields.String(required=False, allow_none=True, validate=validate.Length(max=255))

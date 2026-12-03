@@ -1,0 +1,235 @@
+import os
+from datetime import timedelta
+from pathlib import Path
+from dotenv import load_dotenv
+
+BASE_DIR = Path(__file__).resolve().parent
+REPO_ROOT = BASE_DIR.parent
+
+# Load .env from repo root or backend directory for local development only.
+# Existing environment variables always take precedence.
+if os.environ.get("FLASK_ENV", "development").lower() != "production":
+    for env_path in (REPO_ROOT / ".env", BASE_DIR / ".env"):
+        if env_path.exists():
+            load_dotenv(env_path, override=False)
+
+
+def _as_bool(value: str | None, default: bool = False) -> bool:
+    if value is None:
+        return default
+    return value.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _normalize_database_url(raw_url: str | None) -> str | None:
+    if not raw_url:
+        return None
+    url = raw_url.strip()
+    if url.startswith("postgres://"):
+        url = "postgresql+psycopg://" + url[len("postgres://") :]
+    elif url.startswith("postgresql://") and "+psycopg" not in url.split("://", 1)[0]:
+        url = "postgresql+psycopg://" + url[len("postgresql://") :]
+    return url
+
+
+def _parse_csv(raw: str | None, default: list[str]) -> list[str]:
+    if not raw:
+        return default
+    items = [item.strip().rstrip("/") for item in raw.split(",") if item.strip()]
+    return items or default
+
+
+def _build_cors_origins() -> list[str]:
+    frontend_url = os.environ.get("FRONTEND_URL", "http://localhost:5173").strip().rstrip("/")
+    origins = _parse_csv(
+        os.environ.get("CORS_ORIGINS"),
+        ["http://localhost:5173", "http://127.0.0.1:5173"],
+    )
+    if frontend_url and frontend_url not in origins:
+        origins.append(frontend_url)
+    return origins
+
+
+class BaseConfig:
+    APP_NAME = "Bill My Milk – Smart Milk Billing & Delivery Management"
+    API_VERSION = "v1"
+    TIMEZONE = os.environ.get("TIMEZONE", "Asia/Kolkata")
+    LOG_LEVEL = os.environ.get("LOG_LEVEL", "INFO").upper()
+
+    SECRET_KEY = os.environ.get("SECRET_KEY", "")
+    JWT_SECRET_KEY = os.environ.get("JWT_SECRET_KEY", "")
+
+    SQLALCHEMY_TRACK_MODIFICATIONS = False
+    SQLALCHEMY_ENGINE_OPTIONS = {
+        "pool_pre_ping": True,
+        "pool_recycle": 300,
+        "pool_size": int(os.environ.get("DB_POOL_SIZE", "5")),
+        "max_overflow": int(os.environ.get("DB_MAX_OVERFLOW", "10")),
+    }
+
+    # JWT configuration: access token via Bearer header, refresh token via HttpOnly cookie
+    JWT_TOKEN_LOCATION = ["headers", "cookies"]
+    JWT_HEADER_NAME = "Authorization"
+    JWT_HEADER_TYPE = "Bearer"
+    JWT_ACCESS_TOKEN_EXPIRES = timedelta(
+        minutes=int(os.environ.get("JWT_ACCESS_TOKEN_EXPIRES_MINUTES", "15"))
+    )
+    JWT_REFRESH_TOKEN_EXPIRES = timedelta(
+        days=int(os.environ.get("JWT_REFRESH_TOKEN_EXPIRES_DAYS", "7"))
+    )
+    JWT_REFRESH_COOKIE_NAME = "billmymilk_refresh_token"
+    JWT_REFRESH_COOKIE_PATH = "/api/v1/auth"
+    JWT_REFRESH_CSRF_COOKIE_NAME = "billmymilk_csrf_refresh"
+    JWT_REFRESH_CSRF_COOKIE_PATH = "/api/v1/auth"
+    JWT_CSRF_CHECK_FORM = False
+    JWT_COOKIE_CSRF_PROTECT = True
+    JWT_COOKIE_HTTPONLY = True
+    JWT_COOKIE_SECURE = _as_bool(os.environ.get("JWT_COOKIE_SECURE"), default=False)
+    JWT_COOKIE_SAMESITE = os.environ.get("JWT_COOKIE_SAMESITE", "Lax")
+    REFRESH_ROTATION_GRACE_SECONDS = int(
+        os.environ.get("REFRESH_ROTATION_GRACE_SECONDS", "15")
+    )
+    JWT_ERROR_MESSAGE_KEY = "error"
+
+    # CORS
+    FRONTEND_URL = os.environ.get("FRONTEND_URL", "http://localhost:5173").strip().rstrip("/")
+    CORS_ORIGINS = _build_cors_origins()
+
+    # Rate Limiting & Account Lockout
+    RATELIMIT_STORAGE_URI = os.environ.get("RATELIMIT_STORAGE_URI", "memory://")
+    RATELIMIT_HEADERS_ENABLED = True
+    LOGIN_MAX_ATTEMPTS = int(os.environ.get("LOGIN_MAX_ATTEMPTS", "5"))
+    LOGIN_LOCKOUT_MINUTES = int(os.environ.get("LOGIN_LOCKOUT_MINUTES", "15"))
+
+    # Private Invoice Storage
+    STORAGE_BACKEND = os.environ.get("STORAGE_BACKEND", "local_private").lower()
+    LOCAL_PRIVATE_STORAGE_DIR = os.environ.get(
+        "LOCAL_PRIVATE_STORAGE_DIR",
+        str(BASE_DIR / "private_storage"),
+    )
+    STORAGE_ENDPOINT = os.environ.get("STORAGE_ENDPOINT", "")
+    STORAGE_REGION = os.environ.get("STORAGE_REGION", "auto")
+    STORAGE_BUCKET = os.environ.get("STORAGE_BUCKET", "")
+    STORAGE_ACCESS_KEY = os.environ.get("STORAGE_ACCESS_KEY", "")
+    STORAGE_SECRET_KEY = os.environ.get("STORAGE_SECRET_KEY", "")
+    SIGNED_URL_EXPIRY_SECONDS = int(os.environ.get("SIGNED_URL_EXPIRY_SECONDS", "300"))
+
+    # Official Meta WhatsApp Business Cloud API
+    WHATSAPP_PROVIDER = os.environ.get("WHATSAPP_PROVIDER", "disabled").lower()
+    META_WHATSAPP_TOKEN = os.environ.get("META_WHATSAPP_TOKEN", "")
+    META_WHATSAPP_PHONE_NUMBER_ID = os.environ.get("META_WHATSAPP_PHONE_NUMBER_ID", "")
+    META_WHATSAPP_BUSINESS_ACCOUNT_ID = os.environ.get(
+        "META_WHATSAPP_BUSINESS_ACCOUNT_ID", ""
+    )
+    META_WHATSAPP_VERIFY_TOKEN = os.environ.get("META_WHATSAPP_VERIFY_TOKEN", "")
+    META_WHATSAPP_APP_SECRET = os.environ.get("META_WHATSAPP_APP_SECRET", "")
+    META_WHATSAPP_API_VERSION = os.environ.get("META_WHATSAPP_API_VERSION", "v21.0")
+    META_WHATSAPP_DEFAULT_TEMPLATE = os.environ.get(
+        "META_WHATSAPP_DEFAULT_TEMPLATE", "bill_my_milk_monthly_invoice"
+    )
+    META_WHATSAPP_TEMPLATE_LANG = os.environ.get("META_WHATSAPP_TEMPLATE_LANG", "en_US")
+    META_WHATSAPP_USE_TEMPLATE = _as_bool(
+        os.environ.get("META_WHATSAPP_USE_TEMPLATE"), default=True
+    )
+    WHATSAPP_MAX_RETRIES = int(os.environ.get("WHATSAPP_MAX_RETRIES", "3"))
+
+    # Initial Manager & Admin bootstrap variables (never persisted as secrets in code)
+    MANAGER_INITIAL_NAME = os.environ.get("MANAGER_INITIAL_NAME", "Bill My Milk Manager")
+    MANAGER_INITIAL_USERNAME = os.environ.get("MANAGER_INITIAL_USERNAME", "Dairy@gmail.com")
+    MANAGER_INITIAL_EMAIL = os.environ.get("MANAGER_INITIAL_EMAIL", "Dairy@gmail.com")
+    MANAGER_INITIAL_PASSWORD = os.environ.get("MANAGER_INITIAL_PASSWORD", "")
+
+    ADMIN_INITIAL_NAME = os.environ.get("ADMIN_INITIAL_NAME", "Karthik")
+    ADMIN_INITIAL_USERNAME = os.environ.get("ADMIN_INITIAL_USERNAME", "Karthik")
+    ADMIN_INITIAL_PASSWORD = os.environ.get("ADMIN_INITIAL_PASSWORD", "")
+    ADMIN_SETUP_TOKEN = os.environ.get("ADMIN_SETUP_TOKEN", "")
+
+    MAX_CONTENT_LENGTH = 10 * 1024 * 1024  # 10 MB request cap
+
+
+class DevelopmentConfig(BaseConfig):
+    DEBUG = False
+    TESTING = False
+    ENV_NAME = "development"
+    SECRET_KEY = os.environ.get("SECRET_KEY") or "dev-only-insecure-secret-change-in-prod"
+    JWT_SECRET_KEY = (
+        os.environ.get("JWT_SECRET_KEY") or "dev-only-insecure-jwt-secret-change-in-prod"
+    )
+    SQLALCHEMY_DATABASE_URI = _normalize_database_url(os.environ.get("DATABASE_URL")) or (
+        "postgresql+psycopg://postgres:postgres@localhost:5432/dairyflow"
+    )
+
+
+class TestingConfig(BaseConfig):
+    DEBUG = False
+    TESTING = True
+    ENV_NAME = "testing"
+    SECRET_KEY = os.environ.get("TEST_SECRET_KEY") or "test-secret-key-at-least-32-bytes-long"
+    JWT_SECRET_KEY = (
+        os.environ.get("TEST_JWT_SECRET_KEY") or "test-jwt-secret-key-at-least-32-bytes"
+    )
+    SQLALCHEMY_DATABASE_URI = _normalize_database_url(
+        os.environ.get("TEST_DATABASE_URL") or os.environ.get("DATABASE_URL")
+    ) or "postgresql+psycopg://postgres:postgres@localhost:5432/dairyflow_test"
+    JWT_COOKIE_SECURE = False
+    JWT_COOKIE_CSRF_PROTECT = True
+    RATELIMIT_ENABLED = True
+    RATELIMIT_STORAGE_URI = "memory://"
+    WHATSAPP_PROVIDER = os.environ.get("TEST_WHATSAPP_PROVIDER", "mock")
+    STORAGE_BACKEND = "local_private"
+
+
+class ProductionConfig(BaseConfig):
+    DEBUG = False
+    TESTING = False
+    ENV_NAME = "production"
+    JWT_COOKIE_SECURE = True
+    # Vercel frontend -> Render backend requires SameSite=None over HTTPS for cross-site refresh cookies
+    JWT_COOKIE_SAMESITE = os.environ.get("JWT_COOKIE_SAMESITE", "None")
+
+    @classmethod
+    def validate(cls) -> dict:
+        database_url = _normalize_database_url(os.environ.get("DATABASE_URL"))
+        if not database_url:
+            raise RuntimeError("DATABASE_URL environment variable is required in production.")
+        if database_url.startswith("sqlite"):
+            raise RuntimeError("SQLite is prohibited in production. Configure PostgreSQL DATABASE_URL.")
+
+        secret_key = os.environ.get("SECRET_KEY", "")
+        jwt_secret = os.environ.get("JWT_SECRET_KEY", "")
+        if len(secret_key) < 32:
+            raise RuntimeError("SECRET_KEY must be set to at least 32 characters in production.")
+        if len(jwt_secret) < 32:
+            raise RuntimeError("JWT_SECRET_KEY must be set to at least 32 characters in production.")
+
+        samesite = (os.environ.get("JWT_COOKIE_SAMESITE") or cls.JWT_COOKIE_SAMESITE).strip()
+        if samesite.lower() == "none":
+            samesite = "None"
+        elif samesite.lower() == "lax":
+            samesite = "Lax"
+        elif samesite.lower() == "strict":
+            samesite = "Strict"
+
+        storage_backend = os.environ.get("STORAGE_BACKEND", "s3").lower()
+        if storage_backend not in {"s3"}:
+            raise RuntimeError(
+                "Production must use durable private object storage (STORAGE_BACKEND=s3)."
+            )
+        for key in ("STORAGE_BUCKET", "STORAGE_ACCESS_KEY", "STORAGE_SECRET_KEY"):
+            if not os.environ.get(key):
+                raise RuntimeError(f"{key} is required when STORAGE_BACKEND=s3 in production.")
+
+        return {
+            "SQLALCHEMY_DATABASE_URI": database_url,
+            "SECRET_KEY": secret_key,
+            "JWT_SECRET_KEY": jwt_secret,
+            "STORAGE_BACKEND": storage_backend,
+            "JWT_COOKIE_SAMESITE": samesite,
+            "JWT_COOKIE_SECURE": True,
+        }
+
+
+CONFIG_MAP = {
+    "development": DevelopmentConfig,
+    "testing": TestingConfig,
+    "production": ProductionConfig,
+}
