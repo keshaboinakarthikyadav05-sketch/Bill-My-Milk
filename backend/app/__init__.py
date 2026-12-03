@@ -8,6 +8,7 @@ from flask_limiter.errors import RateLimitExceeded
 from marshmallow import ValidationError
 from sqlalchemy.exc import IntegrityError
 from werkzeug.exceptions import HTTPException
+from werkzeug.middleware.proxy_fix import ProxyFix
 
 from config import CONFIG_MAP, ProductionConfig
 from extensions import cors, db, jwt, limiter, migrate
@@ -34,6 +35,9 @@ def create_app(config_name: str | None = None) -> Flask:
     flask_app.config.from_object(cfg_class)
     if env_name == "production":
         flask_app.config.update(ProductionConfig.validate())
+        flask_app.wsgi_app = ProxyFix(
+            flask_app.wsgi_app, x_for=1, x_proto=1, x_host=1
+        )
 
     logging.basicConfig(
         level=getattr(logging, flask_app.config.get("LOG_LEVEL", "INFO"), logging.INFO),

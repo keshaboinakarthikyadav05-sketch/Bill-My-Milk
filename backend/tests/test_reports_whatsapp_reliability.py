@@ -217,6 +217,32 @@ def test_production_config_rejects_sqlite_and_missing_secrets(monkeypatch):
     with pytest.raises(RuntimeError, match="SQLite is prohibited"):
         ProductionConfig.validate()
 
+    monkeypatch.setenv("DATABASE_URL", "postgresql+psycopg://u:p@db.example.com:5432/bmm")
+    monkeypatch.setenv("SECRET_KEY", "replace-with-a-64-char-random-secret-key")
+    with pytest.raises(RuntimeError, match="non-placeholder"):
+        ProductionConfig.validate()
+
+    monkeypatch.setenv("SECRET_KEY", "a" * 64)
+    monkeypatch.setenv("WHATSAPP_PROVIDER", "mock")
+    with pytest.raises(RuntimeError, match="mock"):
+        ProductionConfig.validate()
+
+    monkeypatch.setenv("WHATSAPP_PROVIDER", "disabled")
+    monkeypatch.setenv("STORAGE_BACKEND", "local_private")
+    with pytest.raises(RuntimeError, match="STORAGE_BACKEND=s3"):
+        ProductionConfig.validate()
+
+    monkeypatch.setenv("STORAGE_BACKEND", "s3")
+    monkeypatch.setenv("STORAGE_BUCKET", "bmm-private")
+    monkeypatch.setenv("STORAGE_ACCESS_KEY", "ak")
+    monkeypatch.setenv("STORAGE_SECRET_KEY", "sk")
+    monkeypatch.setenv("FRONTEND_URL", "https://billmymilk.vercel.app")
+    monkeypatch.setenv("CORS_ORIGINS", "https://billmymilk.vercel.app")
+    cfg = ProductionConfig.validate()
+    assert cfg["JWT_COOKIE_SECURE"] is True
+    assert cfg["JWT_COOKIE_SAMESITE"] == "None"
+    assert "https://billmymilk.vercel.app" in cfg["CORS_ORIGINS"]
+
 
 def test_concurrent_duplicate_delivery_constraint_protection(
     app, admin_user, make_customer

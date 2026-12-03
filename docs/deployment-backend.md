@@ -17,7 +17,7 @@ Create a **Web Service** linked to your GitHub repository (or deploy via `render
 - **Runtime**: Python 3 (`backend/runtime.txt` specifies `python-3.12.8`)
 - **Build Command**: `pip install -r requirements.txt`
 - **Pre-Deploy Command** (controlled single-execution migration step): `flask --app wsgi:app db upgrade`
-- **Start Command**: `gunicorn wsgi:app --bind 0.0.0.0:$PORT --workers 2 --threads 4 --timeout 120`
+- **Start Command**: `gunicorn wsgi:app --bind 0.0.0.0:$PORT --workers 1 --threads 8 --timeout 120` (use `--workers 2 --threads 4` when pairing with a shared `RATELIMIT_STORAGE_URI=redis://...`)
 - **Health Check Path**: `/api/v1/health`
 
 ## 4. Required Production Environment Variables

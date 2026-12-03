@@ -43,9 +43,24 @@ def main() -> int:
     if os.environ.get("WHATSAPP_PROVIDER", "").lower() == "mock":
         errors.append("WHATSAPP_PROVIDER='mock' is not allowed in production.")
 
-    if os.environ.get("MANAGER_INITIAL_PASSWORD") or os.environ.get("ADMIN_INITIAL_PASSWORD"):
+    samesite = os.environ.get("JWT_COOKIE_SAMESITE", "None").strip().lower()
+    if samesite not in {"none", "lax", "strict"}:
+        errors.append("JWT_COOKIE_SAMESITE must be None, Lax, or Strict.")
+    if samesite == "none" and os.environ.get("JWT_COOKIE_SECURE", "true").strip().lower() != "true":
+        errors.append("JWT_COOKIE_SECURE must be 'true' when JWT_COOKIE_SAMESITE=None.")
+
+    for url_var in ("FRONTEND_URL", "CORS_ORIGINS"):
+        val = os.environ.get(url_var, "").lower()
+        if "localhost" in val or "127.0.0.1" in val:
+            errors.append(f"{url_var} must point to deployed HTTPS origins, not localhost.")
+
+    if (
+        os.environ.get("MANAGER_INITIAL_PASSWORD")
+        or os.environ.get("ADMIN_INITIAL_PASSWORD")
+        or os.environ.get("ADMIN_SETUP_TOKEN")
+    ):
         print(
-            "WARNING: Initial bootstrap password env var is still set. Remove MANAGER_INITIAL_PASSWORD / ADMIN_INITIAL_PASSWORD after one-time bootstrap.",
+            "WARNING: Initial bootstrap env vars are still set. Remove MANAGER_INITIAL_PASSWORD, ADMIN_INITIAL_PASSWORD, and ADMIN_SETUP_TOKEN after one-time setup.",
             file=sys.stderr,
         )
 

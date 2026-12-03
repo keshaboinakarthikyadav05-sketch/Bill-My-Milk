@@ -171,6 +171,8 @@ api.interceptors.response.use(
     const url = originalRequest?.url || '';
     const isAuthBypassEndpoint =
       url.includes('/auth/login') ||
+      url.includes('/auth/manager/login') ||
+      url.includes('/auth/manager/recovery-request') ||
       url.includes('/auth/refresh') ||
       url.includes('/auth/logout') ||
       url.includes('/auth/admin-setup');

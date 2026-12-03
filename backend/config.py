@@ -182,9 +182,16 @@ class ProductionConfig(BaseConfig):
     DEBUG = False
     TESTING = False
     ENV_NAME = "production"
+    SECRET_KEY = ""
+    JWT_SECRET_KEY = ""
     JWT_COOKIE_SECURE = True
     # Vercel frontend -> Render backend requires SameSite=None over HTTPS for cross-site refresh cookies
     JWT_COOKIE_SAMESITE = os.environ.get("JWT_COOKIE_SAMESITE", "None")
+    WHATSAPP_PROVIDER = os.environ.get("WHATSAPP_PROVIDER", "disabled").lower()
+    MANAGER_INITIAL_USERNAME = os.environ.get("MANAGER_INITIAL_USERNAME", "")
+    MANAGER_INITIAL_EMAIL = os.environ.get("MANAGER_INITIAL_EMAIL", "")
+    ADMIN_INITIAL_PASSWORD = ""
+    ADMIN_SETUP_TOKEN = ""
 
     @classmethod
     def validate(cls) -> dict:
@@ -196,18 +203,24 @@ class ProductionConfig(BaseConfig):
 
         secret_key = os.environ.get("SECRET_KEY", "")
         jwt_secret = os.environ.get("JWT_SECRET_KEY", "")
-        if len(secret_key) < 32:
-            raise RuntimeError("SECRET_KEY must be set to at least 32 characters in production.")
-        if len(jwt_secret) < 32:
-            raise RuntimeError("JWT_SECRET_KEY must be set to at least 32 characters in production.")
+        if len(secret_key) < 32 or "replace-with" in secret_key or "dev-only" in secret_key:
+            raise RuntimeError(
+                "SECRET_KEY must be set to a strong non-placeholder random value (>= 32 chars) in production."
+            )
+        if len(jwt_secret) < 32 or "replace-with" in jwt_secret or "dev-only" in jwt_secret:
+            raise RuntimeError(
+                "JWT_SECRET_KEY must be set to a strong non-placeholder random value (>= 32 chars) in production."
+            )
 
-        samesite = (os.environ.get("JWT_COOKIE_SAMESITE") or cls.JWT_COOKIE_SAMESITE).strip()
-        if samesite.lower() == "none":
-            samesite = "None"
-        elif samesite.lower() == "lax":
-            samesite = "Lax"
-        elif samesite.lower() == "strict":
-            samesite = "Strict"
+        whatsapp_provider = os.environ.get("WHATSAPP_PROVIDER", "disabled").strip().lower()
+        if whatsapp_provider == "mock":
+            raise RuntimeError("WHATSAPP_PROVIDER='mock' is prohibited in production.")
+
+        samesite_raw = (os.environ.get("JWT_COOKIE_SAMESITE") or cls.JWT_COOKIE_SAMESITE).strip()
+        samesite_map = {"none": "None", "lax": "Lax", "strict": "Strict"}
+        samesite = samesite_map.get(samesite_raw.lower())
+        if not samesite:
+            raise RuntimeError("JWT_COOKIE_SAMESITE must be one of None, Lax, or Strict.")
 
         storage_backend = os.environ.get("STORAGE_BACKEND", "s3").lower()
         if storage_backend not in {"s3"}:
@@ -222,7 +235,10 @@ class ProductionConfig(BaseConfig):
             "SQLALCHEMY_DATABASE_URI": database_url,
             "SECRET_KEY": secret_key,
             "JWT_SECRET_KEY": jwt_secret,
+            "CORS_ORIGINS": _build_cors_origins(),
+            "FRONTEND_URL": os.environ.get("FRONTEND_URL", cls.FRONTEND_URL).strip().rstrip("/"),
             "STORAGE_BACKEND": storage_backend,
+            "WHATSAPP_PROVIDER": whatsapp_provider,
             "JWT_COOKIE_SAMESITE": samesite,
             "JWT_COOKIE_SECURE": True,
         }
